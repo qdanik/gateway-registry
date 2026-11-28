@@ -53,7 +53,8 @@ Deregistering and `SyncWriters` remove an expired instance the same way as a liv
 
 ## Rules
 
-- `RegisterInstance` is writer only and upserts one instance of the sender, at most once per `min_update_interval_blocks` per instance and at most `max_instances_per_address` per address.
+- `RegisterInstance` is writer only and upserts one instance of the sender, at most `max_instances_per_address` per address. A stored instance can be refreshed at most once per `min_update_interval_blocks`; the interval counts from the stored row only, so after `DeregisterInstance` the same id registers again at once, like a new id.
+- `SetPaused` refuses `RegisterInstance` only. `DeregisterInstance`, `PruneExpired`, the owner commands and queries still run while paused.
 - An instance is expired when `height - updated_height >= instance_ttl_blocks` (16200). Queries skip expired instances at once; they are deleted lazily, up to `prune_per_write` (10) by each `RegisterInstance` or up to 100 by `PruneExpired`, oldest first.
 - `SyncWriters`, `SetPaused`, `SetOwner` and `UpdateConfig` are owner only. `SyncWriters` deletes all instances of removed addresses.
 - `SetOwner` only proposes the new owner; the old one stays in charge until the proposed address sends `AcceptOwner`. A later `SetOwner` replaces the proposal.
