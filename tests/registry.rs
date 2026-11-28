@@ -1431,3 +1431,88 @@ fn set_owner_leaves_the_owner_in_charge_until_accepted() {
         .exec(&owner, &ExecuteMsg::SetPaused { paused: true })
         .unwrap();
 }
+
+#[test]
+fn validate_config_bounds_the_limits_that_drive_gas() {
+    let over = [
+        (
+            Config {
+                prune_per_write: 101,
+                ..valid_config()
+            },
+            "prune_per_write is over its limit",
+        ),
+        (
+            Config {
+                max_instances_per_address: 65,
+                ..valid_config()
+            },
+            "max_instances_per_address is over its limit",
+        ),
+        (
+            Config {
+                max_topics: 33,
+                ..valid_config()
+            },
+            "max_topics is over its limit",
+        ),
+        (
+            Config {
+                max_endpoint_len: 513,
+                ..valid_config()
+            },
+            "max_endpoint_len is over its limit",
+        ),
+        (
+            Config {
+                max_endpoint_len: 10,
+                ..valid_config()
+            },
+            "max_endpoint_len is below the shortest endpoint",
+        ),
+    ];
+    for (config, reason) in over {
+        assert_invalid_config(validate_config(&config), reason);
+    }
+
+    let at_limits = Config {
+        prune_per_write: 100,
+        max_instances_per_address: 64,
+        max_topics: 32,
+        max_endpoint_len: 512,
+        ..valid_config()
+    };
+    validate_config(&at_limits).unwrap();
+    validate_config(&Config {
+        max_endpoint_len: "https://a:1".len() as u32,
+        max_topics: 0,
+        ..valid_config()
+    })
+    .unwrap();
+}
+
+#[test]
+fn update_config_refuses_an_unbounded_prune_per_write() {
+    let mut suite = Suite::new(&[]);
+    let owner = suite.owner.clone();
+
+    let refused = suite.exec(
+        &owner,
+        &ExecuteMsg::UpdateConfig {
+            max_endpoint_len: 256,
+            max_topics: 16,
+            max_instances_per_address: 16,
+            min_update_interval_blocks: MIN_INTERVAL,
+            instance_ttl_blocks: TTL,
+            prune_per_write: u32::MAX,
+        },
+    );
+
+    assert_err(
+        refused,
+        ContractError::InvalidConfig {
+            reason: "prune_per_write is over its limit".to_string(),
+        },
+    );
+    assert_eq!(stored_config(&suite).prune_per_write, 10);
+}

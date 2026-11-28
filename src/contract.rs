@@ -21,6 +21,10 @@ const INSTANCE_TTL_BLOCKS: u64 = 16200;
 const MAX_INSTANCE_TTL_BLOCKS: u64 = 5_913_000;
 const PRUNE_PER_WRITE: u32 = 10;
 const MAX_PRUNE_LIMIT: u32 = 100;
+const MAX_INSTANCES_PER_ADDRESS_LIMIT: u32 = 64;
+const MAX_TOPICS_LIMIT: u32 = 32;
+const MAX_ENDPOINT_LEN_LIMIT: u32 = 512;
+const MIN_ENDPOINT_LEN: u32 = "https://a:1".len() as u32;
 const MAX_PAGE_LIMIT: u32 = 100;
 const MAX_MEMBERS_OF_ADDRESSES: usize = 100;
 const MAX_INSTANCE_ID_LEN: usize = 32;
@@ -449,8 +453,18 @@ pub fn validate_config(config: &Config) -> Result<(), ContractError> {
         "instance_ttl_blocks is over its limit"
     } else if config.prune_per_write == 0 {
         "prune_per_write must be positive"
+    } else if config.prune_per_write > MAX_PRUNE_LIMIT {
+        "prune_per_write is over its limit"
     } else if config.max_instances_per_address == 0 {
         "max_instances_per_address must be positive"
+    } else if config.max_instances_per_address > MAX_INSTANCES_PER_ADDRESS_LIMIT {
+        "max_instances_per_address is over its limit"
+    } else if config.max_topics > MAX_TOPICS_LIMIT {
+        "max_topics is over its limit"
+    } else if config.max_endpoint_len > MAX_ENDPOINT_LEN_LIMIT {
+        "max_endpoint_len is over its limit"
+    } else if config.max_endpoint_len < MIN_ENDPOINT_LEN {
+        "max_endpoint_len is below the shortest endpoint"
     } else if config.min_update_interval_blocks >= config.instance_ttl_blocks {
         "min_update_interval_blocks must be below instance_ttl_blocks"
     } else {
