@@ -30,9 +30,10 @@ const SPKI_SHA256_LEN: usize = 32;
 pub fn instantiate(
     deps: DepsMut,
     env: Env,
-    _info: MessageInfo,
+    info: MessageInfo,
     msg: InstantiateMsg,
 ) -> Result<Response, ContractError> {
+    ensure_no_funds(&info)?;
     set_contract_version(deps.storage, CONTRACT_NAME, CONTRACT_VERSION)?;
 
     let config = Config {
@@ -64,6 +65,7 @@ pub fn execute(
     info: MessageInfo,
     msg: ExecuteMsg,
 ) -> Result<Response, ContractError> {
+    ensure_no_funds(&info)?;
     match msg {
         ExecuteMsg::RegisterInstance {
             instance_id,
@@ -442,6 +444,13 @@ pub fn validate_config(config: &Config) -> Result<(), ContractError> {
     Err(ContractError::InvalidConfig {
         reason: reason.to_string(),
     })
+}
+
+fn ensure_no_funds(info: &MessageInfo) -> Result<(), ContractError> {
+    if !info.funds.is_empty() {
+        return Err(ContractError::FundsNotAccepted {});
+    }
+    Ok(())
 }
 
 fn ensure_owner(storage: &dyn Storage, sender: &Addr) -> Result<Config, ContractError> {

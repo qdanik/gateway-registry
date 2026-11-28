@@ -53,6 +53,7 @@ Deregistering and `SyncWriters` remove an expired instance the same way as a liv
 - `RegisterInstance` is writer only and upserts one instance of the sender, at most once per `min_update_interval_blocks` per instance and at most `max_instances_per_address` per address.
 - An instance is expired when `height - updated_height >= instance_ttl_blocks` (16200). Queries skip expired instances at once; they are deleted lazily, up to 10 by each `RegisterInstance` or up to 100 by `PruneExpired`, oldest first.
 - `SyncWriters`, `SetPaused`, `SetOwner` and `UpdateConfig` are owner only. `SyncWriters` deletes all instances of removed addresses.
+- No message takes funds: instantiate and every execute message refuse attached coins with `FundsNotAccepted`.
 
 ## Changing the limits
 

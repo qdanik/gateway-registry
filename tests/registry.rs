@@ -1329,3 +1329,54 @@ fn instantiate_rejects_an_absurd_interval() {
         },
     );
 }
+
+#[test]
+fn funds_are_refused_by_instantiate_and_execute() {
+    let api = cosmwasm_std::testing::MockApi::default();
+    let owner = api.addr_make("owner");
+    let mut app = cw_multi_test::AppBuilder::new().build(|router, _api, storage| {
+        router
+            .bank
+            .init_balance(storage, &owner, cosmwasm_std::coins(1_000, "ngonka"))
+            .unwrap();
+    });
+    let code_id = app.store_code(contract());
+    let msg = InstantiateMsg {
+        owner: owner.to_string(),
+        writers: vec![],
+        max_endpoint_len: 256,
+        max_topics: 16,
+        max_instances_per_address: 16,
+        min_update_interval_blocks: MIN_INTERVAL,
+    };
+    let refused = app.instantiate_contract(
+        code_id,
+        owner.clone(),
+        &msg,
+        &cosmwasm_std::coins(400, "ngonka"),
+        "gateway-registry",
+        None,
+    );
+    assert_err(
+        refused.map(|_| AppResponse::default()),
+        ContractError::FundsNotAccepted {},
+    );
+    let registry = app
+        .instantiate_contract(code_id, owner.clone(), &msg, &[], "gateway-registry", None)
+        .unwrap();
+
+    let refused = app.execute_contract(
+        owner.clone(),
+        registry.clone(),
+        &ExecuteMsg::DeregisterInstance {
+            instance_id: "a".to_string(),
+        },
+        &cosmwasm_std::coins(250, "ngonka"),
+    );
+
+    assert_err(refused, ContractError::FundsNotAccepted {});
+    let held = app.wrap().query_balance(&registry, "ngonka").unwrap();
+    assert!(held.amount.is_zero());
+    let kept = app.wrap().query_balance(&owner, "ngonka").unwrap();
+    assert_eq!(kept.amount, cosmwasm_std::Uint256::from(1_000u128));
+}
