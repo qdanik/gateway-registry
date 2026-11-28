@@ -4,13 +4,14 @@ use cosmwasm_std::{
     entry_point, to_json_binary, Addr, Api, Binary, Deps, DepsMut, Env, Event, HexBinary,
     MessageInfo, Order, Response, StdResult, Storage,
 };
-use cw2::set_contract_version;
+use cw2::{ensure_from_older_version, set_contract_version};
 use cw_storage_plus::Bound;
 
 use crate::error::ContractError;
-use crate::msg::{ExecuteMsg, InstantiateMsg, MigrateMsg, QueryMsg};
+use crate::msg::{ExecuteMsg, InstantiateMsg, MembersResponse, MigrateMsg, QueryMsg};
 use crate::state::{
-    Config, Instance, WritersSource, BY_HEIGHT, CONFIG, INSTANCES, WRITERS, WRITERS_SYNCED_AT,
+    Config, Instance, WritersSource, BY_HEIGHT, CONFIG, INSTANCES, PENDING_OWNER, WRITERS,
+    WRITERS_SYNCED_AT,
 };
 
 const CONTRACT_NAME: &str = "gateway-registry";
@@ -20,8 +21,13 @@ const INSTANCE_TTL_BLOCKS: u64 = 16200;
 const MAX_INSTANCE_TTL_BLOCKS: u64 = 5_913_000;
 const PRUNE_PER_WRITE: u32 = 10;
 const MAX_PRUNE_LIMIT: u32 = 100;
+const MAX_INSTANCES_PER_ADDRESS_LIMIT: u32 = 64;
+const MAX_TOPICS_LIMIT: u32 = 32;
+const MAX_ENDPOINT_LEN_LIMIT: u32 = 512;
+const MIN_ENDPOINT_LEN: u32 = "https://a:1".len() as u32;
 const MAX_PAGE_LIMIT: u32 = 100;
 const MAX_MEMBERS_OF_ADDRESSES: usize = 100;
+const MAX_MEMBERS_SCAN: usize = 300;
 const MAX_INSTANCE_ID_LEN: usize = 32;
 const MAX_TOPIC_LEN: usize = 32;
 const SPKI_SHA256_LEN: usize = 32;
@@ -30,9 +36,10 @@ const SPKI_SHA256_LEN: usize = 32;
 pub fn instantiate(
     deps: DepsMut,
     env: Env,
-    _info: MessageInfo,
+    info: MessageInfo,
     msg: InstantiateMsg,
 ) -> Result<Response, ContractError> {
+    ensure_no_funds(&info)?;
     set_contract_version(deps.storage, CONTRACT_NAME, CONTRACT_VERSION)?;
 
     let config = Config {
@@ -64,6 +71,7 @@ pub fn execute(
     info: MessageInfo,
     msg: ExecuteMsg,
 ) -> Result<Response, ContractError> {
+    ensure_no_funds(&info)?;
     match msg {
         ExecuteMsg::RegisterInstance {
             instance_id,
@@ -88,6 +96,7 @@ pub fn execute(
         ExecuteMsg::SyncWriters { writers } => sync_writers(deps, env, info, writers),
         ExecuteMsg::SetPaused { paused } => set_paused(deps, info, paused),
         ExecuteMsg::SetOwner { owner } => set_owner(deps, info, owner),
+        ExecuteMsg::AcceptOwner {} => accept_owner(deps, info),
         ExecuteMsg::UpdateConfig {
             max_endpoint_len,
             max_topics,
@@ -291,11 +300,24 @@ fn set_paused(deps: DepsMut, info: MessageInfo, paused: bool) -> Result<Response
 }
 
 fn set_owner(deps: DepsMut, info: MessageInfo, owner: String) -> Result<Response, ContractError> {
-    let mut config = ensure_owner(deps.storage, &info.sender)?;
-    config.owner = deps.api.addr_validate(&owner)?;
-    CONFIG.save(deps.storage, &config)?;
+    ensure_owner(deps.storage, &info.sender)?;
+    let pending = deps.api.addr_validate(&owner)?;
+    PENDING_OWNER.save(deps.storage, &pending)?;
     Ok(Response::new()
         .add_attribute("action", "set_owner")
+        .add_attribute("pending_owner", pending.as_str()))
+}
+
+fn accept_owner(deps: DepsMut, info: MessageInfo) -> Result<Response, ContractError> {
+    if PENDING_OWNER.may_load(deps.storage)?.as_ref() != Some(&info.sender) {
+        return Err(ContractError::Unauthorized {});
+    }
+    PENDING_OWNER.remove(deps.storage);
+    let mut config = CONFIG.load(deps.storage)?;
+    config.owner = info.sender;
+    CONFIG.save(deps.storage, &config)?;
+    Ok(Response::new()
+        .add_attribute("action", "accept_owner")
         .add_attribute("owner", config.owner.as_str()))
 }
 
@@ -333,7 +355,8 @@ pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> Result<Binary, ContractErro
         }
         QueryMsg::Member { address } => {
             let address = deps.api.addr_validate(&address)?;
-            to_json_binary(&live_instances(deps, &env, &address)?)?
+            let config = CONFIG.load(deps.storage)?;
+            to_json_binary(&live_instances(deps, &env, &config, &address)?)?
         }
         QueryMsg::MembersOf { addresses } => {
             to_json_binary(&query_members_of(deps, &env, addresses)?)?
@@ -370,11 +393,12 @@ fn query_members_of(
     if addresses.len() > MAX_MEMBERS_OF_ADDRESSES {
         return Err(ContractError::TooManyAddresses {});
     }
+    let config = CONFIG.load(deps.storage)?;
     addresses
         .into_iter()
         .map(|address| {
             let validated = deps.api.addr_validate(&address)?;
-            let instances = live_instances(deps, env, &validated)?;
+            let instances = live_instances(deps, env, &config, &validated)?;
             Ok((address, instances))
         })
         .collect()
@@ -385,7 +409,7 @@ fn query_members(
     env: &Env,
     start_after: Option<(String, String)>,
     limit: Option<u32>,
-) -> Result<Vec<(String, Instance)>, ContractError> {
+) -> Result<MembersResponse, ContractError> {
     let config = CONFIG.load(deps.storage)?;
     let start_after = start_after
         .map(|(address, id)| deps.api.addr_validate(&address).map(|a| (a, id)))
@@ -394,23 +418,37 @@ fn query_members(
         .as_ref()
         .map(|(address, id)| Bound::exclusive((address, id.as_str())));
 
+    let limit = page_limit(limit);
     let mut members = Vec::new();
-    for item in INSTANCES.range(deps.storage, start, None, Order::Ascending) {
-        if members.len() == page_limit(limit) {
-            break;
+    let mut last_read = None;
+    let rows = INSTANCES.range(deps.storage, start, None, Order::Ascending);
+    for (scanned, item) in rows.enumerate() {
+        if members.len() == limit || scanned == MAX_MEMBERS_SCAN {
+            return Ok(MembersResponse {
+                members,
+                next_start_after: last_read,
+            });
         }
-        let ((address, _), instance) = item?;
+        let ((address, instance_id), instance) = item?;
         if !is_expired(&instance, env.block.height, &config) {
-            members.push((address.into_string(), instance));
+            members.push((address.to_string(), instance));
         }
+        last_read = Some((address.into_string(), instance_id));
     }
-    Ok(members)
+    Ok(MembersResponse {
+        members,
+        next_start_after: None,
+    })
 }
 
-fn live_instances(deps: Deps, env: &Env, address: &Addr) -> Result<Vec<Instance>, ContractError> {
-    let config = CONFIG.load(deps.storage)?;
+fn live_instances(
+    deps: Deps,
+    env: &Env,
+    config: &Config,
+    address: &Addr,
+) -> Result<Vec<Instance>, ContractError> {
     let mut instances = load_instances(deps.storage, address)?;
-    instances.retain(|instance| !is_expired(instance, env.block.height, &config));
+    instances.retain(|instance| !is_expired(instance, env.block.height, config));
     Ok(instances)
 }
 
@@ -420,7 +458,7 @@ fn page_limit(limit: Option<u32>) -> usize {
 
 #[entry_point]
 pub fn migrate(deps: DepsMut, _env: Env, _msg: MigrateMsg) -> Result<Response, ContractError> {
-    set_contract_version(deps.storage, CONTRACT_NAME, CONTRACT_VERSION)?;
+    ensure_from_older_version(deps.storage, CONTRACT_NAME, CONTRACT_VERSION)?;
     Ok(Response::new().add_attribute("action", "migrate"))
 }
 
@@ -432,8 +470,18 @@ pub fn validate_config(config: &Config) -> Result<(), ContractError> {
         "instance_ttl_blocks is over its limit"
     } else if config.prune_per_write == 0 {
         "prune_per_write must be positive"
+    } else if config.prune_per_write > MAX_PRUNE_LIMIT {
+        "prune_per_write is over its limit"
     } else if config.max_instances_per_address == 0 {
         "max_instances_per_address must be positive"
+    } else if config.max_instances_per_address > MAX_INSTANCES_PER_ADDRESS_LIMIT {
+        "max_instances_per_address is over its limit"
+    } else if config.max_topics > MAX_TOPICS_LIMIT {
+        "max_topics is over its limit"
+    } else if config.max_endpoint_len > MAX_ENDPOINT_LEN_LIMIT {
+        "max_endpoint_len is over its limit"
+    } else if config.max_endpoint_len < MIN_ENDPOINT_LEN {
+        "max_endpoint_len is below the shortest endpoint"
     } else if config.min_update_interval_blocks >= config.instance_ttl_blocks {
         "min_update_interval_blocks must be below instance_ttl_blocks"
     } else {
@@ -442,6 +490,13 @@ pub fn validate_config(config: &Config) -> Result<(), ContractError> {
     Err(ContractError::InvalidConfig {
         reason: reason.to_string(),
     })
+}
+
+fn ensure_no_funds(info: &MessageInfo) -> Result<(), ContractError> {
+    if !info.funds.is_empty() {
+        return Err(ContractError::FundsNotAccepted {});
+    }
+    Ok(())
 }
 
 fn ensure_owner(storage: &dyn Storage, sender: &Addr) -> Result<Config, ContractError> {

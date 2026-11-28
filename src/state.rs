@@ -42,6 +42,8 @@ pub struct Instance {
 }
 
 pub const CONFIG: Item<Config> = Item::new("config");
+/// Set by SetOwner; becomes the owner when it sends AcceptOwner
+pub const PENDING_OWNER: Item<Addr> = Item::new("pending_owner");
 pub const WRITERS: Map<&Addr, ()> = Map::new("writers");
 /// Height of the last SyncWriters
 pub const WRITERS_SYNCED_AT: Item<u64> = Item::new("writers_synced_at");

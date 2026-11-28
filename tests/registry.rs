@@ -2,7 +2,7 @@ use cosmwasm_std::testing::{mock_dependencies, mock_env};
 use cosmwasm_std::{Addr, Empty, HexBinary, StdResult};
 use cw_multi_test::{App, AppResponse, Contract, ContractWrapper, Executor};
 use gateway_registry::contract::{execute, instantiate, migrate, query, validate_config};
-use gateway_registry::msg::{ExecuteMsg, InstantiateMsg, MigrateMsg, QueryMsg};
+use gateway_registry::msg::{ExecuteMsg, InstantiateMsg, MembersResponse, MigrateMsg, QueryMsg};
 use gateway_registry::state::{Config, Instance, WritersSource, BY_HEIGHT, INSTANCES, WRITERS};
 use gateway_registry::ContractError;
 
@@ -170,7 +170,7 @@ fn non_writer_rejected() {
     assert!(suite.member(&stranger).is_empty());
 }
 
-/// SyncWriters, SetPaused and SetOwner refuse everyone but the owner, and SetOwner hands the role over.
+/// SyncWriters, SetPaused and SetOwner refuse everyone but the owner, and SetOwner then AcceptOwner hands the role over.
 #[test]
 fn owner_only_commands() {
     let writer = addr("writer");
@@ -182,6 +182,7 @@ fn owner_only_commands() {
         ExecuteMsg::SetOwner {
             owner: writer.to_string(),
         },
+        ExecuteMsg::AcceptOwner {},
     ] {
         assert_err(suite.exec(&writer, &msg), ContractError::Unauthorized {});
     }
@@ -195,6 +196,15 @@ fn owner_only_commands() {
             },
         )
         .unwrap();
+    assert_err(
+        suite.exec(&writer, &ExecuteMsg::AcceptOwner {}),
+        ContractError::Unauthorized {},
+    );
+    suite.exec(&new_owner, &ExecuteMsg::AcceptOwner {}).unwrap();
+    assert_err(
+        suite.exec(&new_owner, &ExecuteMsg::AcceptOwner {}),
+        ContractError::Unauthorized {},
+    );
     let config: Config = suite
         .app
         .wrap()
@@ -376,7 +386,7 @@ fn queries_do_not_return_expired_instance() {
         )
         .unwrap();
     assert_eq!(of, vec![(writer.to_string(), vec![])]);
-    let members: Vec<(String, Instance)> = suite
+    let members: MembersResponse = suite
         .app
         .wrap()
         .query_wasm_smart(
@@ -387,7 +397,8 @@ fn queries_do_not_return_expired_instance() {
             },
         )
         .unwrap();
-    assert!(members.is_empty());
+    assert!(members.members.is_empty());
+    assert_eq!(members.next_start_after, None);
     assert_eq!(suite.stored_instances().len(), 1);
 }
 
@@ -786,7 +797,7 @@ fn members_pagination_skips_expired() {
     }
     suite.advance(TTL - 1);
 
-    let page: Vec<(String, Instance)> = suite
+    let page: MembersResponse = suite
         .app
         .wrap()
         .query_wasm_smart(
@@ -797,9 +808,13 @@ fn members_pagination_skips_expired() {
             },
         )
         .unwrap();
-    let ids: Vec<&str> = page.iter().map(|(_, i)| i.instance_id.as_str()).collect();
+    let ids: Vec<&str> = page
+        .members
+        .iter()
+        .map(|(_, i)| i.instance_id.as_str())
+        .collect();
     assert_eq!(ids, ["b", "c"]);
-    let page: Vec<(String, Instance)> = suite
+    let page: MembersResponse = suite
         .app
         .wrap()
         .query_wasm_smart(
@@ -810,7 +825,11 @@ fn members_pagination_skips_expired() {
             },
         )
         .unwrap();
-    let ids: Vec<&str> = page.iter().map(|(_, i)| i.instance_id.as_str()).collect();
+    let ids: Vec<&str> = page
+        .members
+        .iter()
+        .map(|(_, i)| i.instance_id.as_str())
+        .collect();
     assert_eq!(ids, ["d"]);
 }
 
@@ -1328,4 +1347,327 @@ fn instantiate_rejects_an_absurd_interval() {
             reason: "min_update_interval_blocks must be below instance_ttl_blocks".to_string(),
         },
     );
+}
+
+#[test]
+fn funds_are_refused_by_instantiate_and_execute() {
+    let api = cosmwasm_std::testing::MockApi::default();
+    let owner = api.addr_make("owner");
+    let mut app = cw_multi_test::AppBuilder::new().build(|router, _api, storage| {
+        router
+            .bank
+            .init_balance(storage, &owner, cosmwasm_std::coins(1_000, "ngonka"))
+            .unwrap();
+    });
+    let code_id = app.store_code(contract());
+    let msg = InstantiateMsg {
+        owner: owner.to_string(),
+        writers: vec![],
+        max_endpoint_len: 256,
+        max_topics: 16,
+        max_instances_per_address: 16,
+        min_update_interval_blocks: MIN_INTERVAL,
+    };
+    let refused = app.instantiate_contract(
+        code_id,
+        owner.clone(),
+        &msg,
+        &cosmwasm_std::coins(400, "ngonka"),
+        "gateway-registry",
+        None,
+    );
+    assert_err(
+        refused.map(|_| AppResponse::default()),
+        ContractError::FundsNotAccepted {},
+    );
+    let registry = app
+        .instantiate_contract(code_id, owner.clone(), &msg, &[], "gateway-registry", None)
+        .unwrap();
+
+    let refused = app.execute_contract(
+        owner.clone(),
+        registry.clone(),
+        &ExecuteMsg::DeregisterInstance {
+            instance_id: "a".to_string(),
+        },
+        &cosmwasm_std::coins(250, "ngonka"),
+    );
+
+    assert_err(refused, ContractError::FundsNotAccepted {});
+    let held = app.wrap().query_balance(&registry, "ngonka").unwrap();
+    assert!(held.amount.is_zero());
+    let kept = app.wrap().query_balance(&owner, "ngonka").unwrap();
+    assert_eq!(kept.amount, cosmwasm_std::Uint256::from(1_000u128));
+}
+
+#[test]
+fn migrate_refuses_another_contract_and_a_newer_version() {
+    let mut deps = mock_dependencies();
+    cw2::set_contract_version(deps.as_mut().storage, "crates.io:other-contract", "0.0.1").unwrap();
+    let err = migrate(deps.as_mut(), mock_env(), MigrateMsg {}).unwrap_err();
+    assert!(err.to_string().contains("Cannot migrate from"), "{err}");
+    let stored = cw2::get_contract_version(deps.as_ref().storage).unwrap();
+    assert_eq!(stored.contract, "crates.io:other-contract");
+
+    cw2::set_contract_version(deps.as_mut().storage, "gateway-registry", "9.9.9").unwrap();
+    let err = migrate(deps.as_mut(), mock_env(), MigrateMsg {}).unwrap_err();
+    assert!(err.to_string().contains("newer version"), "{err}");
+    let stored = cw2::get_contract_version(deps.as_ref().storage).unwrap();
+    assert_eq!(stored.version, "9.9.9");
+}
+
+#[test]
+fn set_owner_leaves_the_owner_in_charge_until_accepted() {
+    let mut suite = Suite::new(&[]);
+    let owner = suite.owner.clone();
+    let typo = addr("typo-nobody-holds-this-key");
+
+    suite
+        .exec(
+            &owner,
+            &ExecuteMsg::SetOwner {
+                owner: typo.to_string(),
+            },
+        )
+        .unwrap();
+
+    assert_eq!(stored_config(&suite).owner, owner);
+    assert_err(
+        suite.exec(&typo, &ExecuteMsg::SetPaused { paused: true }),
+        ContractError::Unauthorized {},
+    );
+    suite
+        .exec(&owner, &ExecuteMsg::SetPaused { paused: true })
+        .unwrap();
+}
+
+#[test]
+fn validate_config_bounds_the_limits_that_drive_gas() {
+    let over = [
+        (
+            Config {
+                prune_per_write: 101,
+                ..valid_config()
+            },
+            "prune_per_write is over its limit",
+        ),
+        (
+            Config {
+                max_instances_per_address: 65,
+                ..valid_config()
+            },
+            "max_instances_per_address is over its limit",
+        ),
+        (
+            Config {
+                max_topics: 33,
+                ..valid_config()
+            },
+            "max_topics is over its limit",
+        ),
+        (
+            Config {
+                max_endpoint_len: 513,
+                ..valid_config()
+            },
+            "max_endpoint_len is over its limit",
+        ),
+        (
+            Config {
+                max_endpoint_len: 10,
+                ..valid_config()
+            },
+            "max_endpoint_len is below the shortest endpoint",
+        ),
+    ];
+    for (config, reason) in over {
+        assert_invalid_config(validate_config(&config), reason);
+    }
+
+    let at_limits = Config {
+        prune_per_write: 100,
+        max_instances_per_address: 64,
+        max_topics: 32,
+        max_endpoint_len: 512,
+        ..valid_config()
+    };
+    validate_config(&at_limits).unwrap();
+    validate_config(&Config {
+        max_endpoint_len: "https://a:1".len() as u32,
+        max_topics: 0,
+        ..valid_config()
+    })
+    .unwrap();
+}
+
+#[test]
+fn update_config_refuses_an_unbounded_prune_per_write() {
+    let mut suite = Suite::new(&[]);
+    let owner = suite.owner.clone();
+
+    let refused = suite.exec(
+        &owner,
+        &ExecuteMsg::UpdateConfig {
+            max_endpoint_len: 256,
+            max_topics: 16,
+            max_instances_per_address: 16,
+            min_update_interval_blocks: MIN_INTERVAL,
+            instance_ttl_blocks: TTL,
+            prune_per_write: u32::MAX,
+        },
+    );
+
+    assert_err(
+        refused,
+        ContractError::InvalidConfig {
+            reason: "prune_per_write is over its limit".to_string(),
+        },
+    );
+    assert_eq!(stored_config(&suite).prune_per_write, 10);
+}
+
+struct CountingStorage {
+    inner: cosmwasm_std::testing::MockStorage,
+    rows: std::cell::Cell<usize>,
+    config_reads: std::cell::Cell<usize>,
+}
+
+impl cosmwasm_std::Storage for CountingStorage {
+    fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
+        if key == b"config" {
+            self.config_reads.set(self.config_reads.get() + 1);
+        }
+        self.inner.get(key)
+    }
+    fn range<'a>(
+        &'a self,
+        start: Option<&[u8]>,
+        end: Option<&[u8]>,
+        order: cosmwasm_std::Order,
+    ) -> Box<dyn Iterator<Item = cosmwasm_std::Record> + 'a> {
+        Box::new(
+            self.inner
+                .range(start, end, order)
+                .inspect(|_| self.rows.set(self.rows.get() + 1)),
+        )
+    }
+    fn set(&mut self, key: &[u8], value: &[u8]) {
+        self.inner.set(key, value);
+    }
+    fn remove(&mut self, key: &[u8]) {
+        self.inner.remove(key);
+    }
+}
+
+fn counting_query<T: serde::de::DeserializeOwned>(
+    storage: &CountingStorage,
+    env: &cosmwasm_std::Env,
+    msg: QueryMsg,
+) -> T {
+    storage.rows.set(0);
+    storage.config_reads.set(0);
+    let querier = cosmwasm_std::testing::MockQuerier::<Empty>::default();
+    let api = cosmwasm_std::testing::MockApi::default();
+    let deps = cosmwasm_std::Deps {
+        storage,
+        api: &api,
+        querier: cosmwasm_std::QuerierWrapper::new(&querier),
+    };
+    cosmwasm_std::from_json(query(deps, env.clone(), msg).unwrap()).unwrap()
+}
+
+fn backlog_storage() -> (CountingStorage, cosmwasm_std::Env, Vec<Addr>) {
+    let mut deps = mock_dependencies();
+    let owner = deps.api.addr_make("owner");
+    let idle: Vec<Addr> = (0..50)
+        .map(|i| deps.api.addr_make(&format!("idle{i}")))
+        .collect();
+    let live: Vec<Addr> = (0..10)
+        .map(|i| deps.api.addr_make(&format!("live{i}")))
+        .collect();
+    let mut env = mock_env();
+    let info = cosmwasm_std::testing::message_info(&owner, &[]);
+    let msg = InstantiateMsg {
+        owner: owner.to_string(),
+        writers: idle.iter().chain(&live).map(Addr::to_string).collect(),
+        max_endpoint_len: 256,
+        max_topics: 16,
+        max_instances_per_address: 16,
+        min_update_interval_blocks: MIN_INTERVAL,
+    };
+    instantiate(deps.as_mut(), env.clone(), info, msg).unwrap();
+    for writer in &idle {
+        for i in 0..16 {
+            let info = cosmwasm_std::testing::message_info(writer, &[]);
+            execute(
+                deps.as_mut(),
+                env.clone(),
+                info,
+                register_msg(&format!("i{i}")),
+            )
+            .unwrap();
+        }
+    }
+    env.block.height += MIN_INTERVAL;
+    for writer in &live {
+        let info = cosmwasm_std::testing::message_info(writer, &[]);
+        execute(deps.as_mut(), env.clone(), info, register_msg("a")).unwrap();
+    }
+    env.block.height += TTL - MIN_INTERVAL;
+    let storage = CountingStorage {
+        inner: std::mem::take(&mut deps.storage),
+        rows: std::cell::Cell::new(0),
+        config_reads: std::cell::Cell::new(0),
+    };
+    (storage, env, live)
+}
+
+#[test]
+fn members_reads_a_bounded_number_of_rows_per_page() {
+    let (storage, env, live) = backlog_storage();
+    let mut found = Vec::new();
+    let mut start_after = None;
+
+    for _ in 0..10 {
+        let page: MembersResponse = counting_query(
+            &storage,
+            &env,
+            QueryMsg::Members {
+                start_after,
+                limit: Some(100),
+            },
+        );
+        assert!(
+            storage.rows.get() <= 301,
+            "read {} rows",
+            storage.rows.get()
+        );
+        found.extend(page.members.into_iter().map(|(address, _)| address));
+        start_after = page.next_start_after;
+        if start_after.is_none() {
+            break;
+        }
+    }
+
+    assert_eq!(start_after, None, "Members gave a cursor after 10 pages");
+    let mut expected: Vec<String> = live.iter().map(Addr::to_string).collect();
+    expected.sort();
+    assert_eq!(found, expected);
+}
+
+#[test]
+fn members_of_loads_the_config_once() {
+    let (storage, env, live) = backlog_storage();
+
+    let members: Vec<(String, Vec<Instance>)> = counting_query(
+        &storage,
+        &env,
+        QueryMsg::MembersOf {
+            addresses: live.iter().map(Addr::to_string).collect(),
+        },
+    );
+
+    assert_eq!(members.len(), 10);
+    assert!(members.iter().all(|(_, instances)| instances.len() == 1));
+    assert_eq!(storage.config_reads.get(), 1);
 }

@@ -2,12 +2,12 @@
 set -e
 
 PROJECT_NAME="gateway_registry"
-SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" &> /dev/null && pwd )"
+SCRIPT_DIR="$( cd "$( dirname "$0" )" > /dev/null 2>&1 && pwd )"
 
 echo "🔨 Building $PROJECT_NAME contract..."
 
 # Clean previous build artifacts
-rm -rf artifacts/ && mkdir -p artifacts/
+rm -rf "$SCRIPT_DIR/artifacts" && mkdir -p "$SCRIPT_DIR/artifacts"
 
 # Build optimized WASM using cosmwasm rust-optimizer
 docker run --rm \

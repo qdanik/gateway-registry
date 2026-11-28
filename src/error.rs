@@ -41,4 +41,7 @@ pub enum ContractError {
 
     #[error("Invalid config: {reason}")]
     InvalidConfig { reason: String },
+
+    #[error("This contract accepts no funds")]
+    FundsNotAccepted {},
 }
