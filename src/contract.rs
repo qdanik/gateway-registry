@@ -8,7 +8,7 @@ use cw2::{ensure_from_older_version, set_contract_version};
 use cw_storage_plus::Bound;
 
 use crate::error::ContractError;
-use crate::msg::{ExecuteMsg, InstantiateMsg, MigrateMsg, QueryMsg};
+use crate::msg::{ExecuteMsg, InstantiateMsg, MembersResponse, MigrateMsg, QueryMsg};
 use crate::state::{
     Config, Instance, WritersSource, BY_HEIGHT, CONFIG, INSTANCES, PENDING_OWNER, WRITERS,
     WRITERS_SYNCED_AT,
@@ -27,6 +27,7 @@ const MAX_ENDPOINT_LEN_LIMIT: u32 = 512;
 const MIN_ENDPOINT_LEN: u32 = "https://a:1".len() as u32;
 const MAX_PAGE_LIMIT: u32 = 100;
 const MAX_MEMBERS_OF_ADDRESSES: usize = 100;
+const MAX_MEMBERS_SCAN: usize = 300;
 const MAX_INSTANCE_ID_LEN: usize = 32;
 const MAX_TOPIC_LEN: usize = 32;
 const SPKI_SHA256_LEN: usize = 32;
@@ -354,7 +355,8 @@ pub fn query(deps: Deps, env: Env, msg: QueryMsg) -> Result<Binary, ContractErro
         }
         QueryMsg::Member { address } => {
             let address = deps.api.addr_validate(&address)?;
-            to_json_binary(&live_instances(deps, &env, &address)?)?
+            let config = CONFIG.load(deps.storage)?;
+            to_json_binary(&live_instances(deps, &env, &config, &address)?)?
         }
         QueryMsg::MembersOf { addresses } => {
             to_json_binary(&query_members_of(deps, &env, addresses)?)?
@@ -391,11 +393,12 @@ fn query_members_of(
     if addresses.len() > MAX_MEMBERS_OF_ADDRESSES {
         return Err(ContractError::TooManyAddresses {});
     }
+    let config = CONFIG.load(deps.storage)?;
     addresses
         .into_iter()
         .map(|address| {
             let validated = deps.api.addr_validate(&address)?;
-            let instances = live_instances(deps, env, &validated)?;
+            let instances = live_instances(deps, env, &config, &validated)?;
             Ok((address, instances))
         })
         .collect()
@@ -406,7 +409,7 @@ fn query_members(
     env: &Env,
     start_after: Option<(String, String)>,
     limit: Option<u32>,
-) -> Result<Vec<(String, Instance)>, ContractError> {
+) -> Result<MembersResponse, ContractError> {
     let config = CONFIG.load(deps.storage)?;
     let start_after = start_after
         .map(|(address, id)| deps.api.addr_validate(&address).map(|a| (a, id)))
@@ -415,23 +418,37 @@ fn query_members(
         .as_ref()
         .map(|(address, id)| Bound::exclusive((address, id.as_str())));
 
+    let limit = page_limit(limit);
     let mut members = Vec::new();
-    for item in INSTANCES.range(deps.storage, start, None, Order::Ascending) {
-        if members.len() == page_limit(limit) {
-            break;
+    let mut last_read = None;
+    let rows = INSTANCES.range(deps.storage, start, None, Order::Ascending);
+    for (scanned, item) in rows.enumerate() {
+        if members.len() == limit || scanned == MAX_MEMBERS_SCAN {
+            return Ok(MembersResponse {
+                members,
+                next_start_after: last_read,
+            });
         }
-        let ((address, _), instance) = item?;
+        let ((address, instance_id), instance) = item?;
         if !is_expired(&instance, env.block.height, &config) {
-            members.push((address.into_string(), instance));
+            members.push((address.to_string(), instance));
         }
+        last_read = Some((address.into_string(), instance_id));
     }
-    Ok(members)
+    Ok(MembersResponse {
+        members,
+        next_start_after: None,
+    })
 }
 
-fn live_instances(deps: Deps, env: &Env, address: &Addr) -> Result<Vec<Instance>, ContractError> {
-    let config = CONFIG.load(deps.storage)?;
+fn live_instances(
+    deps: Deps,
+    env: &Env,
+    config: &Config,
+    address: &Addr,
+) -> Result<Vec<Instance>, ContractError> {
     let mut instances = load_instances(deps.storage, address)?;
-    instances.retain(|instance| !is_expired(instance, env.block.height, &config));
+    instances.retain(|instance| !is_expired(instance, env.block.height, config));
     Ok(instances)
 }
 

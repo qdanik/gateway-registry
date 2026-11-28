@@ -1,9 +1,10 @@
 use cosmwasm_schema::{cw_serde, QueryResponses};
 use cosmwasm_std::HexBinary;
 
-// Only the QueryResponses derive reads these, and it is compiled out on wasm.
+use crate::state::Instance;
+// Only the QueryResponses derive reads this, and it is compiled out on wasm.
 #[cfg(not(target_arch = "wasm32"))]
-use crate::state::{Config, Instance};
+use crate::state::Config;
 
 #[cw_serde]
 pub struct InstantiateMsg {
@@ -69,10 +70,17 @@ pub enum QueryMsg {
     /// At most 100 addresses
     #[returns(Vec<(String, Vec<Instance>)>)]
     MembersOf { addresses: Vec<String> },
-    /// start_after is (address, instance_id); limit at most 100
-    #[returns(Vec<(String, Instance)>)]
+    /// start_after is (address, instance_id); limit at most 100. Reads at most 300 stored instances, so a page can hold fewer than limit; continue from next_start_after
+    #[returns(MembersResponse)]
     Members {
         start_after: Option<(String, String)>,
         limit: Option<u32>,
     },
+}
+
+#[cw_serde]
+pub struct MembersResponse {
+    pub members: Vec<(String, Instance)>,
+    /// The last (address, instance_id) read; None once the end is reached
+    pub next_start_after: Option<(String, String)>,
 }

@@ -31,7 +31,7 @@ flowchart TB
     anyone -.-> queries
 ```
 
-Anyone can query, and `Member`, `MembersOf` and `Members` return live instances only. `SyncWriters` also deletes the instances of removed addresses.
+Anyone can query, and `Member`, `MembersOf` and `Members` return live instances only. `SyncWriters` also deletes the instances of removed addresses. A `Members` page reads at most 300 stored instances, so behind a backlog of expired ones it can hold fewer than `limit`; continue from its `next_start_after` until that is `null`.
 
 Expiry hides an instance from those queries but does not delete it. Refreshing means `RegisterInstance` with the same id, at most once per `min_update_interval_blocks`. Raising `instance_ttl_blocks` also brings an expired instance back.
 
