@@ -10,7 +10,8 @@ use cw_storage_plus::Bound;
 use crate::error::ContractError;
 use crate::msg::{ExecuteMsg, InstantiateMsg, MigrateMsg, QueryMsg};
 use crate::state::{
-    Config, Instance, WritersSource, BY_HEIGHT, CONFIG, INSTANCES, WRITERS, WRITERS_SYNCED_AT,
+    Config, Instance, WritersSource, BY_HEIGHT, CONFIG, INSTANCES, PENDING_OWNER, WRITERS,
+    WRITERS_SYNCED_AT,
 };
 
 const CONTRACT_NAME: &str = "gateway-registry";
@@ -90,6 +91,7 @@ pub fn execute(
         ExecuteMsg::SyncWriters { writers } => sync_writers(deps, env, info, writers),
         ExecuteMsg::SetPaused { paused } => set_paused(deps, info, paused),
         ExecuteMsg::SetOwner { owner } => set_owner(deps, info, owner),
+        ExecuteMsg::AcceptOwner {} => accept_owner(deps, info),
         ExecuteMsg::UpdateConfig {
             max_endpoint_len,
             max_topics,
@@ -293,11 +295,24 @@ fn set_paused(deps: DepsMut, info: MessageInfo, paused: bool) -> Result<Response
 }
 
 fn set_owner(deps: DepsMut, info: MessageInfo, owner: String) -> Result<Response, ContractError> {
-    let mut config = ensure_owner(deps.storage, &info.sender)?;
-    config.owner = deps.api.addr_validate(&owner)?;
-    CONFIG.save(deps.storage, &config)?;
+    ensure_owner(deps.storage, &info.sender)?;
+    let pending = deps.api.addr_validate(&owner)?;
+    PENDING_OWNER.save(deps.storage, &pending)?;
     Ok(Response::new()
         .add_attribute("action", "set_owner")
+        .add_attribute("pending_owner", pending.as_str()))
+}
+
+fn accept_owner(deps: DepsMut, info: MessageInfo) -> Result<Response, ContractError> {
+    if PENDING_OWNER.may_load(deps.storage)?.as_ref() != Some(&info.sender) {
+        return Err(ContractError::Unauthorized {});
+    }
+    PENDING_OWNER.remove(deps.storage);
+    let mut config = CONFIG.load(deps.storage)?;
+    config.owner = info.sender;
+    CONFIG.save(deps.storage, &config)?;
+    Ok(Response::new()
+        .add_attribute("action", "accept_owner")
         .add_attribute("owner", config.owner.as_str()))
 }
 

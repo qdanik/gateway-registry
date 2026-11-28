@@ -34,8 +34,10 @@ pub enum ExecuteMsg {
     SyncWriters { writers: Vec<String> },
     /// Owner only
     SetPaused { paused: bool },
-    /// Owner only
+    /// Owner only; proposes the new owner, who takes over by sending AcceptOwner
     SetOwner { owner: String },
+    /// Sent by the address proposed in the last SetOwner
+    AcceptOwner {},
     /// Owner only; replaces every limit, validated as at instantiate. Stored instances are kept; see the README
     UpdateConfig {
         max_endpoint_len: u32,

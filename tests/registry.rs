@@ -170,7 +170,7 @@ fn non_writer_rejected() {
     assert!(suite.member(&stranger).is_empty());
 }
 
-/// SyncWriters, SetPaused and SetOwner refuse everyone but the owner, and SetOwner hands the role over.
+/// SyncWriters, SetPaused and SetOwner refuse everyone but the owner, and SetOwner then AcceptOwner hands the role over.
 #[test]
 fn owner_only_commands() {
     let writer = addr("writer");
@@ -182,6 +182,7 @@ fn owner_only_commands() {
         ExecuteMsg::SetOwner {
             owner: writer.to_string(),
         },
+        ExecuteMsg::AcceptOwner {},
     ] {
         assert_err(suite.exec(&writer, &msg), ContractError::Unauthorized {});
     }
@@ -195,6 +196,15 @@ fn owner_only_commands() {
             },
         )
         .unwrap();
+    assert_err(
+        suite.exec(&writer, &ExecuteMsg::AcceptOwner {}),
+        ContractError::Unauthorized {},
+    );
+    suite.exec(&new_owner, &ExecuteMsg::AcceptOwner {}).unwrap();
+    assert_err(
+        suite.exec(&new_owner, &ExecuteMsg::AcceptOwner {}),
+        ContractError::Unauthorized {},
+    );
     let config: Config = suite
         .app
         .wrap()
@@ -1395,4 +1405,29 @@ fn migrate_refuses_another_contract_and_a_newer_version() {
     assert!(err.to_string().contains("newer version"), "{err}");
     let stored = cw2::get_contract_version(deps.as_ref().storage).unwrap();
     assert_eq!(stored.version, "9.9.9");
+}
+
+#[test]
+fn set_owner_leaves_the_owner_in_charge_until_accepted() {
+    let mut suite = Suite::new(&[]);
+    let owner = suite.owner.clone();
+    let typo = addr("typo-nobody-holds-this-key");
+
+    suite
+        .exec(
+            &owner,
+            &ExecuteMsg::SetOwner {
+                owner: typo.to_string(),
+            },
+        )
+        .unwrap();
+
+    assert_eq!(stored_config(&suite).owner, owner);
+    assert_err(
+        suite.exec(&typo, &ExecuteMsg::SetPaused { paused: true }),
+        ContractError::Unauthorized {},
+    );
+    suite
+        .exec(&owner, &ExecuteMsg::SetPaused { paused: true })
+        .unwrap();
 }
