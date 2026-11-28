@@ -83,7 +83,7 @@ inferenced tx wasm store artifacts/gateway_registry.wasm --from <deployer>
 inferenced tx wasm migrate <CONTRACT> <NEW_CODE_ID> '{}' --from <ADMIN>
 ```
 
-`migrate` only records the new contract version, so a release that changes the layout of stored state has to convert it there.
+`migrate` refuses state of another contract or of a newer version, and otherwise only records the new contract version, so a release that changes the layout of stored state has to convert it there.
 
 ## Build
 

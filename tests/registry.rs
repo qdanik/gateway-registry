@@ -1380,3 +1380,19 @@ fn funds_are_refused_by_instantiate_and_execute() {
     let kept = app.wrap().query_balance(&owner, "ngonka").unwrap();
     assert_eq!(kept.amount, cosmwasm_std::Uint256::from(1_000u128));
 }
+
+#[test]
+fn migrate_refuses_another_contract_and_a_newer_version() {
+    let mut deps = mock_dependencies();
+    cw2::set_contract_version(deps.as_mut().storage, "crates.io:other-contract", "0.0.1").unwrap();
+    let err = migrate(deps.as_mut(), mock_env(), MigrateMsg {}).unwrap_err();
+    assert!(err.to_string().contains("Cannot migrate from"), "{err}");
+    let stored = cw2::get_contract_version(deps.as_ref().storage).unwrap();
+    assert_eq!(stored.contract, "crates.io:other-contract");
+
+    cw2::set_contract_version(deps.as_mut().storage, "gateway-registry", "9.9.9").unwrap();
+    let err = migrate(deps.as_mut(), mock_env(), MigrateMsg {}).unwrap_err();
+    assert!(err.to_string().contains("newer version"), "{err}");
+    let stored = cw2::get_contract_version(deps.as_ref().storage).unwrap();
+    assert_eq!(stored.version, "9.9.9");
+}
