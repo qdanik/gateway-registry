@@ -83,7 +83,7 @@ inferenced tx wasm instantiate <CODE_ID> '{"owner":"<OWNER>","writers":[],"max_e
 
 Storing the code takes about 2.8 million gas, far over the 200000 default of `inferenced tx`, so the gas limit and fee are set explicitly. Add `--node` and `--chain-id` for the network you deploy to.
 
-See [docs/mainnet-deployment.md](docs/mainnet-deployment.md) for the gonka mainnet procedure: the chain facts, a deployment from one personal key, the writers, the gateway wiring and how to hand the admin to a multisig or to governance later.
+The gonka mainnet steps are in [docs/deployment.md](docs/deployment.md) for a deployment and [docs/migrate.md](docs/migrate.md) for an upgrade.
 
 To upgrade, store the new code and migrate from the admin account. The contract keeps its address, writers, config and instances.
 
