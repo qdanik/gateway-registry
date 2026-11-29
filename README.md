@@ -77,15 +77,19 @@ The gateway has its own copies of four of these and of the refresh that keeps an
 Instantiate with a wasm admin, because a contract instantiated with `--no-admin` can never change its code. The admin is a chain-level role, separate from the contract's `owner`: `SetOwner` does not move it, and `tx wasm set-contract-admin` does.
 
 ```bash
-inferenced tx wasm store artifacts/gateway_registry.wasm --from <deployer>
-inferenced tx wasm instantiate <CODE_ID> '{"owner":"<OWNER>","writers":[],"max_endpoint_len":256,"max_topics":16,"max_instances_per_address":16,"min_update_interval_blocks":100}' --label gateway-registry --admin <ADMIN> --from <deployer>
+inferenced tx wasm store artifacts/gateway_registry.wasm --from <deployer> --gas 4000000 --fees 4000000ngonka
+inferenced tx wasm instantiate <CODE_ID> '{"owner":"<OWNER>","writers":[],"max_endpoint_len":256,"max_topics":16,"max_instances_per_address":16,"min_update_interval_blocks":100}' --label gateway-registry --admin <ADMIN> --from <deployer> --gas 400000 --fees 400000ngonka
 ```
+
+Storing the code takes about 2.8 million gas, far over the 200000 default of `inferenced tx`, so the gas limit and fee are set explicitly. Add `--node` and `--chain-id` for the network you deploy to.
+
+See [docs/mainnet-deployment.md](docs/mainnet-deployment.md) for the gonka mainnet procedure: the chain facts, the recommended admin, the writers and the gateway wiring.
 
 To upgrade, store the new code and migrate from the admin account. The contract keeps its address, writers, config and instances.
 
 ```bash
-inferenced tx wasm store artifacts/gateway_registry.wasm --from <deployer>
-inferenced tx wasm migrate <CONTRACT> <NEW_CODE_ID> '{}' --from <ADMIN>
+inferenced tx wasm store artifacts/gateway_registry.wasm --from <deployer> --gas 4000000 --fees 4000000ngonka
+inferenced tx wasm migrate <CONTRACT> <NEW_CODE_ID> '{}' --from <ADMIN> --gas 400000 --fees 400000ngonka
 ```
 
 `migrate` refuses state of another contract or of a newer version, and otherwise only records the new contract version, so a release that changes the layout of stored state has to convert it there.
