@@ -1,8 +1,8 @@
 # Publishing gateway-registry on gonka mainnet
 
-This guide takes the contract from source to a live registry that gateways write to. The steps are build and checksum, store, instantiate, sync the writers, wire the gateways, verify, then upgrade, pause and roll back.
+This guide takes the contract from source to a live registry that gateways write to, deployed from one personal key. The steps are build and checksum, store, instantiate, sync the writers, wire the gateways, verify, then upgrade, pause and roll back. The last section hands the admin to a multisig or to governance when you want that.
 
-Every command below is meant to be pasted into one bash session, in order, with the placeholders in angle brackets replaced; "Upgrade through governance" at the end is an alternative to the multisig admin, not a continuation, so run it on its own deployment. Chain facts were read from mainnet at block height 7291292 (2026-11-29) with read-only queries; read them again before you start, because governance can change them.
+Every command below is meant to be pasted into one bash session, in order, with the placeholders in angle brackets replaced; in the last section the multisig and governance routes are alternatives, so run each on its own contract. Chain facts were read from mainnet at block height 7291292 (2026-11-29) with read-only queries; read them again before you start, because governance can change them.
 
 ## What mainnet requires
 
@@ -43,31 +43,24 @@ git clone https://github.com/gonka-ai/gonka && cd gonka && git checkout release/
 export PATH="$PWD/inference-chain/build:$PATH"
 ```
 
-You need `jq`, `curl`, `git`, a Rust toolchain through `rustup` (or Docker) and three kinds of keys in one keyring, each with the address funded on mainnet:
+You need `jq`, `curl`, `git`, a Rust toolchain through `rustup` (or Docker) and one funded key in the keyring. That one key is the deployer, the contract's `owner` and the wasm admin. If you have no key yet, create it with `inferenced keys add <KEY> --keyring-backend <KEYRING_BACKEND>`, back up its mnemonic offline and send it funds. Every transaction pays a fee of 1 ngonka per unit of gas limit, charged in full, so the key needs this much for the steps up to "Pause and roll back":
 
-- A deployer key that pays for store and instantiate. It needs about 4.4 million ngonka to deploy and about 4 million for each upgrade.
-- An owner key, the contract's `owner`. It runs `SyncWriters`, `SetPaused` and `UpdateConfig` and needs 600000 ngonka for each `SyncWriters` and 300000 for each `SetPaused` or `UpdateConfig`.
-- An admin: the wasm admin that can migrate the contract. A 2-of-3 multisig key is recommended; the reasons are given under "Choose the admin".
+- Store: 4000000 ngonka.
+- Instantiate: 400000.
+- `SyncWriters`: 600000, and again for every later sync.
+- `UpdateConfig`: 300000 for each call.
+- `SetPaused`: 300000 for each call, so 600000 to pause and resume.
+- Upgrade: 4000000 to store the new code and 400000 to migrate.
 
-Keep the owner and the admin apart, so that one stolen key does not control both the registry's data and its code. Back up every mnemonic offline.
-
-```bash
-export DEPLOYER_KEY=<DEPLOYER_KEY> OWNER_KEY=<OWNER_KEY> ADMIN_KEY=<ADMIN_KEY>
-export SIGNER_1=<SIGNER_1> SIGNER_2=<SIGNER_2> SIGNER_3=<SIGNER_3>
-inferenced keys add "$ADMIN_KEY" --multisig "$SIGNER_1,$SIGNER_2,$SIGNER_3" --multisig-threshold 2 --keyring-backend "$KEYRING_BACKEND"
-export DEPLOYER=$(inferenced keys show "$DEPLOYER_KEY" -a --keyring-backend "$KEYRING_BACKEND")
-export OWNER=$(inferenced keys show "$OWNER_KEY" -a --keyring-backend "$KEYRING_BACKEND")
-export ADMIN=$(inferenced keys show "$ADMIN_KEY" -a --keyring-backend "$KEYRING_BACKEND")
-```
-
-The three signer keys are ordinary keys that already exist in the keyring. Each signer holds one private key, but every machine that signs needs the public keys of all three to rebuild the same multisig address. The keys are sorted, so the order in `--multisig` does not matter. On the machine that holds a signer key, print its public key and hand it to the others, who import it:
+Deploying, syncing the writers, one `UpdateConfig`, one pause with its resume and one upgrade add up to 10300000 ngonka (about 0.01 GNK); fund the key with 11000000 ngonka to leave some room. The gateway's own key pays its registry writes separately.
 
 ```bash
-inferenced keys show "$SIGNER_2" --pubkey --keyring-backend "$KEYRING_BACKEND"
-inferenced keys add "$SIGNER_2" --pubkey '<PUBKEY_JSON>' --keyring-backend "$KEYRING_BACKEND"
+export KEY=<KEY>
+export ADDR=$(inferenced keys show "$KEY" -a --keyring-backend "$KEYRING_BACKEND")
+q bank balances "$ADDR" | jq -c '.balances'
 ```
 
-A multisig account must hold funds before its first transaction, because a transaction needs the account number. Fund all three addresses from an account you control. The amounts below are fees at 1 ngonka per unit of gas: the deployer pays 4000000 for each store and 400000 for the instantiate, so 10000000 covers the deployment and one upgrade; the owner pays 600000 per `SyncWriters` and 300000 per `SetPaused`; the admin pays 400000 per migrate. The gateway's own key pays 300000 for each registry write.
+The balance must show at least that much `ngonka`. These two helpers send a transaction from a key and wait for it:
 
 ```bash
 send() {
@@ -83,9 +76,6 @@ wait_tx() {
   jq '{code, gas_wanted, gas_used, raw_log}' last-tx.json
   jq -e '.code == 0' last-tx.json > /dev/null
 }
-export FUNDER_KEY=<FUNDER_KEY>
-for to in "$DEPLOYER:10000000" "$OWNER:2000000" "$ADMIN:2000000"; do send 200000 "$FUNDER_KEY" bank send "$FUNDER_KEY" "${to%%:*}" "${to##*:}ngonka"; done
-q bank balances "$ADMIN" | jq -c '.balances'
 ```
 
 `send <gas> <key> <tx arguments>` signs with the key and pays `gas` ngonka. It prints `code` (0 is success), the gas wanted and the gas used, and leaves the full transaction in `last-tx.json`. A transaction that fails in the block, such as an unauthorised call, still pays its fee.
@@ -117,7 +107,7 @@ shasum -a 256 artifacts/gateway_registry.wasm
 
 ```bash
 export WASM=artifacts/gateway_registry.wasm
-send 4000000 "$DEPLOYER_KEY" wasm store "$WASM"
+send 4000000 "$KEY" wasm store "$WASM"
 export CODE_ID=$(jq -r '.events[] | select(.type=="store_code") | .attributes[] | select(.key=="code_id") | .value' last-tx.json | head -n 1)
 echo "$CODE_ID"
 ```
@@ -135,18 +125,13 @@ All three hashes must be equal.
 
 ## Choose the admin
 
-The wasm admin is the only account that can migrate the contract, and a contract instantiated without one can never change its code, so never pass `--no-admin`. The contract's `owner` is a different role: `SetOwner` does not move the admin. There are two sound choices:
-
-- A 2-of-3 multisig, recommended. An upgrade is one transaction signed by two operators and costs a few hundred thousand ngonka. A fix for a bug in the registry can ship the same day. The multisig can hand the admin to governance later with `set-contract-admin`, shown below.
-- The governance module account. Every upgrade is a proposal: a deposit of 500 GNK (1000 GNK expedited), 48 h of voting (12 h expedited) and a vote that can fail. Mainnet already runs a contract this way (proposal 95), and nobody can change the code alone, but a bug cannot be fixed within a day. The registry holds no funds and the load data that gateways exchange through it is shadow-only today, so a same-day fix is worth more than the stronger guarantee. This guide therefore recommends the multisig first and governance as the later step.
-
-The rest of the guide uses the multisig as `$ADMIN`. "Upgrade through governance" gives the governance variant.
+The wasm admin is the only account that can migrate the contract, and a contract instantiated without one can never change its code, so never pass `--no-admin`. The default is the same personal key as admin, which is what the commands below do; the contract's `owner` is a separate role, `SetOwner` does not move the admin, and here the same key holds both. One key then controls both the registry's data and its code, so keep it offline-backed. The admin can be handed over later with `set-contract-admin` to a multisig or to the governance module account without redeploying; see "Handing the admin to a multisig or to governance".
 
 ## Instantiate
 
 ```bash
-export INIT=$(jq -nc --arg owner "$OWNER" '{owner: $owner, writers: [], max_endpoint_len: 256, max_topics: 16, max_instances_per_address: 16, min_update_interval_blocks: 100}')
-send 400000 "$DEPLOYER_KEY" wasm instantiate "$CODE_ID" "$INIT" --label gateway-registry --admin "$ADMIN"
+export INIT=$(jq -nc --arg owner "$ADDR" '{owner: $owner, writers: [], max_endpoint_len: 256, max_topics: 16, max_instances_per_address: 16, min_update_interval_blocks: 100}')
+send 400000 "$KEY" wasm instantiate "$CODE_ID" "$INIT" --label gateway-registry --admin "$ADDR"
 export CONTRACT=$(jq -r '.events[] | select(.type=="instantiate") | .attributes[] | select(.key=="_contract_address") | .value' last-tx.json | head -n 1)
 echo "$CONTRACT"
 ```
@@ -166,10 +151,10 @@ q wasm contract "$CONTRACT" | jq -c '.contract_info | {code_id, creator, admin, 
 q wasm contract-state smart "$CONTRACT" '{"config":{}}' | jq -c '.data'
 ```
 
-The owner changes every limit with `UpdateConfig`, which takes all six values. This call sets the values above again, uses about 157000 gas, and shows the shape of the message:
+The owner (your key) changes every limit with `UpdateConfig`, which takes all six values. This call sets the values above again, uses about 144000 gas, and shows the shape of the message:
 
 ```bash
-send 300000 "$OWNER_KEY" wasm execute "$CONTRACT" '{"update_config":{"max_endpoint_len":256,"max_topics":16,"max_instances_per_address":16,"min_update_interval_blocks":100,"instance_ttl_blocks":16200,"prune_per_write":10}}'
+send 300000 "$KEY" wasm execute "$CONTRACT" '{"update_config":{"max_endpoint_len":256,"max_topics":16,"max_instances_per_address":16,"min_update_interval_blocks":100,"instance_ttl_blocks":16200,"prune_per_write":10}}'
 ```
 
 Record the code id and the contract address in your release notes. They identify your deployment among any copies others publish.
@@ -180,7 +165,7 @@ The contract keeps its own list of writers. It is separate from the chain's `all
 
 ```bash
 export WRITERS=$(q inference params | jq -c '.params.devshard_escrow_params.allowed_creator_addresses')
-send 600000 "$OWNER_KEY" wasm execute "$CONTRACT" "$(jq -nc --argjson w "$WRITERS" '{sync_writers: {writers: $w}}')"
+send 600000 "$KEY" wasm execute "$CONTRACT" "$(jq -nc --argjson w "$WRITERS" '{sync_writers: {writers: $w}}')"
 diff <(jq -r '.[]' <<<"$WRITERS" | sort) <(q wasm contract-state smart "$CONTRACT" '{"writers":{"limit":100}}' | jq -r '.data[]' | sort) && echo writers match the allowlist
 ```
 
@@ -233,11 +218,73 @@ Build the new version, bump `version` in `Cargo.toml` and `Cargo.lock`, and stor
 version() { q wasm contract-state raw "$CONTRACT" "$(printf contract_info | xxd -p)" | jq -r .data | base64 -d; echo; }
 version
 export NEW_WASM=<NEW_WASM>
-send 4000000 "$DEPLOYER_KEY" wasm store "$NEW_WASM"
+send 4000000 "$KEY" wasm store "$NEW_WASM"
 export NEW_CODE_ID=$(jq -r '.events[] | select(.type=="store_code") | .attributes[] | select(.key=="code_id") | .value' last-tx.json | head -n 1)
 ```
 
-Check the new code against its checksum as in "Store", then migrate from the admin multisig. `msign` builds the transaction for the multisig address, signs it with two signer keys, combines the signatures and broadcasts it. With the signers on different machines, run the two `tx sign` lines on their own machines, which must use `--sign-mode amino-json`, and copy the files `sig-1.json` and `sig-2.json` to the machine that combines them:
+Check the new code against its checksum as in "Store", then migrate from your key, which is the admin:
+
+```bash
+send 400000 "$KEY" wasm migrate "$CONTRACT" "$NEW_CODE_ID" '{}'
+version
+q wasm contract "$CONTRACT" | jq -c '.contract_info | {code_id, admin}'
+q wasm contract-history "$CONTRACT" | jq -c '.entries | map({operation, code_id})'
+```
+
+A migrate from a single key used 150876 gas. The contract keeps its address, writers, config and instances. A migrate sent by any other account fails with `can not migrate: unauthorized`. A migrate to a lower version fails with `Cannot migrate from newer version`, and that failed transaction still pays its fee. A release that changes how state is stored has to convert it inside its `migrate`.
+
+## Pause and roll back
+
+`SetPaused` is owner only and refuses `RegisterInstance` and nothing else: deregistering, pruning, the owner's commands and every query still work, and expired instances stay hidden. While paused, gateways keep their last read of the registry, their writes fail and they back off. Entries also keep ageing, so a long pause lets them expire after 16200 blocks.
+
+```bash
+send 300000 "$KEY" wasm execute "$CONTRACT" '{"set_paused":{"paused":true}}'
+q wasm contract-state smart "$CONTRACT" '{"config":{}}' | jq '.data.paused'
+send 300000 "$KEY" wasm execute "$CONTRACT" '{"set_paused":{"paused":false}}'
+```
+
+A migrate cannot go back to an older version. To roll back a faulty release, build the previous source again under a higher version number and migrate to that. Keep every wasm you store, with its checksum. The contract holds no funds, so the worst outcome of a bad release is wrong or missing registry entries, which gateways treat as no peers.
+
+## Handing the admin to a multisig or to governance
+
+Until you hand it over, your personal key is the admin. `set-contract-admin` is one transaction from the current admin and changes nothing else: the contract keeps its address, code, writers, config and instances. The `owner` stays your key, because `set-contract-admin` does not move the owner. There are two sound targets, and each can follow the other later:
+
+- A 2-of-3 multisig. An upgrade is one transaction signed by two operators and costs a few hundred thousand ngonka. A fix for a bug in the registry can ship the same day. The multisig can hand the admin to governance later with `set-contract-admin`.
+- The governance module account. Every upgrade is a proposal: a deposit of 500 GNK (1000 GNK expedited), 48 h of voting (12 h expedited) and a vote that can fail. Mainnet already runs a contract this way (proposal 95), and nobody can change the code alone, but a bug cannot be fixed within a day. The registry holds no funds and the load data that gateways exchange through it is shadow-only today, so a same-day fix is worth more than the stronger guarantee; governance suits a registry that has settled.
+
+Keep the owner and the admin on separate keys after the hand-over, so that one stolen key does not control both the registry's data and its code. Both routes name the governance module account at some point, so read its address once:
+
+```bash
+export GOV=$(q auth module-account gov | jq -r '.account.value.address')
+```
+
+### Hand the admin to a multisig
+
+Create the multisig from three ordinary keys that already exist in the keyring:
+
+```bash
+export ADMIN_KEY=<ADMIN_KEY>
+export SIGNER_1=<SIGNER_1> SIGNER_2=<SIGNER_2> SIGNER_3=<SIGNER_3>
+inferenced keys add "$ADMIN_KEY" --multisig "$SIGNER_1,$SIGNER_2,$SIGNER_3" --multisig-threshold 2 --keyring-backend "$KEYRING_BACKEND"
+export ADMIN=$(inferenced keys show "$ADMIN_KEY" -a --keyring-backend "$KEYRING_BACKEND")
+```
+
+Each signer holds one private key, but every machine that signs needs the public keys of all three to rebuild the same multisig address. The keys are sorted, so the order in `--multisig` does not matter. On the machine that holds a signer key, print its public key and hand it to the others, who import it:
+
+```bash
+inferenced keys show "$SIGNER_2" --pubkey --keyring-backend "$KEYRING_BACKEND"
+inferenced keys add "$SIGNER_2" --pubkey '<PUBKEY_JSON>' --keyring-backend "$KEYRING_BACKEND"
+```
+
+A multisig account must hold funds before its first transaction, because a transaction needs the account number. The multisig pays 400000 per migrate and 300000 per `set-contract-admin`, so 1000000 covers an upgrade and a later hand-over to governance. From your key this costs 1500000 ngonka: the 1000000 sent, 200000 for the send and 300000 for `set-contract-admin`; each later store of new code costs it another 4000000. Send the funds, then make the multisig the admin:
+
+```bash
+send 200000 "$KEY" bank send "$KEY" "$ADMIN" 1000000ngonka
+send 300000 "$KEY" wasm set-contract-admin "$CONTRACT" "$ADMIN"
+q wasm contract "$CONTRACT" | jq -r '.contract_info.admin'
+```
+
+A `set-contract-admin` from your key used 72139 gas. From now on only the multisig can migrate. `msign` builds the transaction for the multisig address, signs it with two signer keys, combines the signatures and broadcasts it. With the signers on different machines, run the two `tx sign` lines on their own machines, which must use `--sign-mode amino-json`, and copy the files `sig-1.json` and `sig-2.json` to the machine that combines them. Store a version above the one the contract runs with your key and read its code id into `NEW_CODE_ID` as in "Upgrade by migrate", then migrate:
 
 ```bash
 msign() {
@@ -257,44 +304,28 @@ q wasm contract "$CONTRACT" | jq -c '.contract_info | {code_id, admin}'
 q wasm contract-history "$CONTRACT" | jq -c '.entries | map({operation, code_id})'
 ```
 
-A migrate used between 164138 and 182425 gas and `set-contract-admin` 85899. The contract keeps its address, writers, config and instances. A migrate sent by any other account fails with `can not migrate: unauthorized`. A migrate to a lower version fails with `Cannot migrate from newer version`, and that failed transaction still pays its fee. A release that changes how state is stored has to convert it inside its `migrate`.
-
-To hand the admin to governance later, the multisig signs `set-contract-admin`; after that only a proposal can migrate:
+A multisig migrate used between 164138 and 182425 gas and a `set-contract-admin` signed by the multisig 85899. To hand the admin on to governance later, the multisig signs `set-contract-admin`; after that only a proposal can migrate:
 
 ```bash
-export GOV=$(q auth module-account gov | jq -r '.account.value.address')
 msign 300000 wasm set-contract-admin "$CONTRACT" "$GOV"
 q wasm contract "$CONTRACT" | jq -r '.contract_info.admin'
 ```
 
-## Pause and roll back
+### Hand the admin to governance
 
-`SetPaused` is owner only and refuses `RegisterInstance` and nothing else: deregistering, pruning, the owner's commands and every query still work, and expired instances stay hidden. While paused, gateways keep their last read of the registry, their writes fail and they back off. Entries also keep ageing, so a long pause lets them expire after 16200 blocks.
-
-```bash
-send 300000 "$OWNER_KEY" wasm execute "$CONTRACT" '{"set_paused":{"paused":true}}'
-q wasm contract-state smart "$CONTRACT" '{"config":{}}' | jq '.data.paused'
-send 300000 "$OWNER_KEY" wasm execute "$CONTRACT" '{"set_paused":{"paused":false}}'
-```
-
-A migrate cannot go back to an older version. To roll back a faulty release, build the previous source again under a higher version number and migrate to that. Keep every wasm you store, with its checksum. The contract holds no funds, so the worst outcome of a bad release is wrong or missing registry entries, which gateways treat as no peers.
-
-## Upgrade through governance
-
-This is an alternative to the multisig admin, so run it on its own deployment, not after the multisig steps above. Instantiate with the governance module account as admin by passing `--admin "$GOV"` instead of the multisig. The upgrade is then a proposal whose message is sent by the governance account. The key that submits the proposal needs the deposit plus 600000 ngonka for the fee, so fund it first. Store the new code, write the proposal and submit it with at least the minimum deposit:
+This is an alternative to the multisig, so run it on a contract that your key still administers, not on one that the multisig holds: the contract from above if you have not handed it over, otherwise a second one made with the commands under "Instantiate". The upgrade is a proposal whose message is sent by the governance account. Your key submits the proposal, so it must hold the deposit and the fees on top of it: 300000 ngonka for `set-contract-admin`, 600000 for the proposal, and 300000 for each vote or top-up of the deposit it sends, and 4000000 to store the new code. Store a version above the one the contract runs as in "Upgrade by migrate", hand the admin over, write the proposal and submit it with at least the minimum deposit:
 
 ```bash
+export CONTRACT=<CONTRACT>
 export DEPOSIT=500000000000ngonka
-send 200000 "$FUNDER_KEY" bank send "$FUNDER_KEY" "$DEPLOYER" "$DEPOSIT"
-send 400000 "$DEPLOYER_KEY" wasm instantiate "$CODE_ID" "$INIT" --label gateway-registry --admin "$GOV"
-export CONTRACT=$(jq -r '.events[] | select(.type=="instantiate") | .attributes[] | select(.key=="_contract_address") | .value' last-tx.json | head -n 1)
+send 300000 "$KEY" wasm set-contract-admin "$CONTRACT" "$GOV"
 jq -n --arg gov "$GOV" --arg contract "$CONTRACT" --arg code "$NEW_CODE_ID" --arg deposit "$DEPOSIT" '{messages: [{"@type": "/cosmwasm.wasm.v1.MsgMigrateContract", sender: $gov, contract: $contract, code_id: $code, msg: {}}], metadata: "", deposit: $deposit, title: "Migrate gateway-registry", summary: ("Migrate the gateway-registry contract to code id " + $code), expedited: false}' > proposal.json
-send 600000 "$DEPLOYER_KEY" gov submit-proposal proposal.json
+send 600000 "$KEY" gov submit-proposal proposal.json
 export PROPOSAL_ID=$(jq -r '.events[] | select(.type=="submit_proposal") | .attributes[] | select(.key=="proposal_id") | .value' last-tx.json | head -n 1)
 q gov proposal "$PROPOSAL_ID" | jq -c '.proposal | {status, voting_end_time}'
 ```
 
-If the deposit sent with the proposal is below the minimum, the proposal waits in the deposit period (up to 24 h on mainnet) until anyone tops it up with `send 300000 "$DEPLOYER_KEY" gov deposit "$PROPOSAL_ID" <AMOUNT>ngonka`. Validators and delegators vote with `gov vote`; follow the vote with `gov tally` and `gov proposal`:
+If the deposit sent with the proposal is below the minimum, the proposal waits in the deposit period (up to 24 h on mainnet) until anyone tops it up with `send 300000 "$KEY" gov deposit "$PROPOSAL_ID" <AMOUNT>ngonka`. Validators and delegators vote with `gov vote`; follow the vote with `gov tally` and `gov proposal`:
 
 ```bash
 export VOTER_KEY=<VOTER_KEY>
